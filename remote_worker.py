@@ -64,10 +64,10 @@ def save_training_state():
             'running': training_state.get('running', False),
             'error': training_state.get('error'),
         }
-        with open(STATE_FILE, 'w') as f:
+        with open(STATE_FILE, 'w', encoding='utf-8') as f:
             json.dump(state, f)
     except Exception as e:
-        print('Error saving state:', e)
+        print('Error saving state:', e, flush=True)
 
 def log_message(msg, show_in_ui=True):
     ts = time.strftime('%H:%M:%S')
@@ -157,7 +157,7 @@ def create_data_yaml(dataset: Path):
             label_files = list((dataset/'labels'/'train').glob('*.txt'))
             max_cls = 0
             for fp in label_files[:10]:
-                with open(fp,'r') as f:
+                with open(fp,'r',encoding='utf-8') as f:
                     for ln in f:
                         parts = ln.strip().split()
                         if parts:
@@ -239,22 +239,18 @@ def convert_obb_labels(dataset: Path):
         log_message(f"✗ Label conversion error: {e}", True)
         return False
 
-def prepare_dataset(zip_path: str):
+def prepare_dataset_from_dir(dataset_dir: Path):
+    """
+    Prepare dataset assuming files are already present in dataset_dir.
+    (Used by /api/dataset/finalize and by the legacy ZIP upload flow.)
+    """
     try:
-        training_state['log']=[]
+        training_state['log'] = []
         log_message("="*30, True)
         log_message("Preparing dataset (remote)...", True)
         log_message("="*30, True)
 
-        if DATASET_DIR.exists():
-            shutil.rmtree(DATASET_DIR)
-        DATASET_DIR.mkdir(exist_ok=True)
-
-        ok, err = safe_extract_zip(zip_path, DATASET_DIR)
-        if not ok:
-            return False, err
-
-        root = find_dataset_root(DATASET_DIR)
+        root = find_dataset_root(dataset_dir)
         ok, err = validate_dataset_structure(root)
         if not ok:
             return False, err
@@ -275,11 +271,34 @@ def prepare_dataset(zip_path: str):
         log_message("="*30, True)
         log_message("✓ Dataset ready (remote)!", True)
         log_message("="*30, True)
-        training_state['dataset_ready']=True
+        training_state['dataset_ready'] = True
         save_training_state()
         return True, str(root)
     except Exception as e:
         log_message(f"✗ Preparation error (remote): {e}", True)
+        return False, str(e)
+
+def prepare_dataset_from_zip(zip_path: str):
+    """
+    Legacy: prepare dataset from a ZIP file (used only by /api/upload_dataset).
+    """
+    try:
+        training_state['log']=[]
+        log_message("="*30, True)
+        log_message("Preparing dataset (remote, ZIP)...", True)
+        log_message("="*30, True)
+
+        if DATASET_DIR.exists():
+            shutil.rmtree(DATASET_DIR)
+        DATASET_DIR.mkdir(exist_ok=True)
+
+        ok, err = safe_extract_zip(zip_path, DATASET_DIR)
+        if not ok:
+            return False, err
+
+        return prepare_dataset_from_dir(DATASET_DIR)
+    except Exception as e:
+        log_message(f"✗ Preparation error (remote ZIP): {e}", True)
         return False, str(e)
 
 # --------- training thread ----------
@@ -312,7 +331,10 @@ def train_yolo_thread(dataset_path: Path):
                 log_message("⚠ Stopping training...", True)
                 raise KeyboardInterrupt()
             if epoch % 5 == 0 or epoch == 1:
-                log_message(f"Epoch {epoch}/{config['epochs']} ({training_state['progress']}%)", True)
+                log_message(
+                    f"Epoch {epoch}/{config['epochs']} ({training_state['progress']}%)",
+                    True
+                )
 
         model.add_callback("on_train_epoch_end", on_epoch_end)
 
@@ -346,7 +368,7 @@ def train_yolo_thread(dataset_path: Path):
             training_state['status'] = 'completed'
             training_state['progress'] = 100
             try:
-                with open(results_dir/'training_config.json','w') as f:
+                with open(results_dir/'training_config.json','w',encoding='utf-8') as f:
                     json.dump(config,f,indent=2)
             except Exception:
                 pass
@@ -372,8 +394,65 @@ def train_yolo_thread(dataset_path: Path):
 def ping():
     return jsonify({'status':'ok','message':'remote worker alive'})
 
+# ---------- NEW: split dataset upload endpoints ----------
+
+@app.route('/api/dataset/init', methods=['POST'])
+def dataset_init():
+    if training_state['running']:
+        return jsonify({'status':'error','message':'Training is running.'}), 400
+
+    # reset dataset + flags
+    training_state['dataset_ready'] = False
+    training_state['results_path'] = None
+    training_state['best_model_path'] = None
+    training_state['error'] = None
+    training_state['log'] = []
+
+    if DATASET_DIR.exists():
+        shutil.rmtree(DATASET_DIR)
+    DATASET_DIR.mkdir(parents=True, exist_ok=True)
+
+    log_message("[remote] Dataset init: cleared DATASET_DIR", True)
+    return jsonify({'status':'success'})
+
+@app.route('/api/dataset/upload_file', methods=['POST'])
+def dataset_upload_file():
+    if training_state['running']:
+        return jsonify({'status':'error','message':'Training is running.'}), 400
+
+    rel_path = request.form.get('rel_path')
+    f = request.files.get('file')
+
+    if not rel_path or not f:
+        return jsonify({'status':'error','message':'rel_path and file are required'}), 400
+
+    # normalise path
+    rel_path = rel_path.strip().lstrip('/').replace('\\', '/')
+    dest = DATASET_DIR / rel_path
+
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    f.save(dest)
+
+    return jsonify({'status':'success'})
+
+@app.route('/api/dataset/finalize', methods=['POST'])
+def dataset_finalize():
+    if training_state['running']:
+        return jsonify({'status':'error','message':'Training is running.'}), 400
+    if not DATASET_DIR.exists():
+        return jsonify({'status':'error','message':'No dataset uploaded'}), 400
+
+    ok, msg = prepare_dataset_from_dir(DATASET_DIR)
+    if not ok:
+        return jsonify({'status':'error','message':msg,'log':training_state['log']}), 400
+
+    root = find_dataset_root(DATASET_DIR)
+    return jsonify({'status':'success','dataset_root': str(root)})
+
+# ---------- Legacy: single ZIP upload (unused by new app, but kept for debug) ----------
+
 @app.route('/api/upload_dataset', methods=['POST'])
-def upload_dataset():
+def upload_dataset_zip():
     if training_state['running']:
         return jsonify({'status':'error','message':'Training is running.'})
     f = request.files.get('file')
@@ -382,10 +461,12 @@ def upload_dataset():
     UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
     path = UPLOAD_DIR / 'dataset.zip'
     f.save(path)
-    ok, msg = prepare_dataset(str(path))
+    ok, msg = prepare_dataset_from_zip(str(path))
     if not ok:
         return jsonify({'status':'error','message':msg,'log':training_state['log']})
     return jsonify({'status':'success','message':'Dataset prepared','log':training_state['log']})
+
+# ---------- Training control ----------
 
 @app.route('/api/config', methods=['POST'])
 def set_config():
@@ -420,6 +501,8 @@ def stop():
 def status():
     return jsonify(training_state)
 
+# ---------- Results & artifacts ----------
+
 @app.route('/api/results')
 def results():
     if not training_state['results_path']:
@@ -446,12 +529,14 @@ def artifacts_zip():
         zip_path.unlink()
     with zipfile.ZipFile(zip_path, 'w', zipfile.ZIP_DEFLATED) as z:
         for root, _, files in os.walk(rdir):
-            for f in files:
-                full = Path(root) / f
+            for f_name in files:
+                full = Path(root) / f_name
                 rel = full.relative_to(rdir.parent)
                 z.write(full, rel)
 
     return send_file(str(zip_path), as_attachment=True, download_name=zip_path.name)
+
+# ---------- main ----------
 
 if __name__ == '__main__':
     UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
