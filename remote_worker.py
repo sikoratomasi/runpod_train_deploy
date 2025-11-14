@@ -1,5 +1,5 @@
 from flask import Flask, request, jsonify, send_file
-import os, threading, time, yaml, math, zipfile, shutil, json
+import os, threading, time, yaml, math, zipfile, shutil, json, subprocess, sys
 from pathlib import Path
 from datetime import datetime
 from typing import Optional
@@ -310,7 +310,25 @@ def train_yolo_thread(dataset_path: Path):
         training_state['stop_requested']=False
         save_training_state()
 
-        from ultralytics import YOLO
+        # Lazy install ultralytics (and deps) if missing
+        try:
+            from ultralytics import YOLO
+        except ImportError:
+            log_message("[remote] ultralytics not found, installing...", True)
+            try:
+                subprocess.check_call([
+                    sys.executable, "-m", "pip", "install",
+                    "ultralytics",
+                    "opencv-python-headless<5"
+                ])
+                log_message("[remote] ultralytics installed.", True)
+                from ultralytics import YOLO
+            except Exception as e:
+                training_state['status'] = 'error'
+                training_state['error'] = f"Failed to install ultralytics: {e}"
+                log_message(f"✗ Failed to install ultralytics: {e}", True)
+                save_training_state()
+                return
 
         dataset_path = Path(dataset_path).absolute()
         data_yaml = dataset_path/'data.yaml'
@@ -426,7 +444,6 @@ def dataset_upload_file():
     if not rel_path or not f:
         return jsonify({'status':'error','message':'rel_path and file are required'}), 400
 
-    # normalise path
     rel_path = rel_path.strip().lstrip('/').replace('\\', '/')
     dest = DATASET_DIR / rel_path
 
@@ -449,7 +466,7 @@ def dataset_finalize():
     root = find_dataset_root(DATASET_DIR)
     return jsonify({'status':'success','dataset_root': str(root)})
 
-# ---------- Legacy: single ZIP upload (unused by new app, but kept for debug) ----------
+# ---------- Legacy: single ZIP upload (debug only) ----------
 
 @app.route('/api/upload_dataset', methods=['POST'])
 def upload_dataset_zip():
@@ -528,9 +545,9 @@ def artifacts_zip():
     if zip_path.exists():
         zip_path.unlink()
     with zipfile.ZipFile(zip_path, 'w', zipfile.ZIP_DEFLATED) as z:
-        for root, _, files in os.walk(rdir):
+        for root_dir, _, files in os.walk(rdir):
             for f_name in files:
-                full = Path(root) / f_name
+                full = Path(root_dir) / f_name
                 rel = full.relative_to(rdir.parent)
                 z.write(full, rel)
 
